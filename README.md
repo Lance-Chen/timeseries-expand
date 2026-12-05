@@ -3,258 +3,180 @@
 [![CI](https://github.com/Lance-Chen/timeseries-expand/actions/workflows/ci.yml/badge.svg)](https://github.com/Lance-Chen/timeseries-expand/actions)
 [![PyPI](https://img.shields.io/pypi/v/timeseries-expand)](https://pypi.org/project/timeseries-expand/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 
-[English](#english) | [中文](#中文)
+Expand a low-frequency time series onto a finer grid by carrying each value forward from its own timestamp until the next one.
 
----
+`timeseries-expand` is a pandas helper for series published on an irregular calendar: a weekly index that slips to Wednesday when Monday is a holiday, a monthly print that skips a month, an annual figure needed on a daily index. It forward-fills. It does not interpolate, and it does not place a value on any timestamp earlier than the one you supplied.
 
-<a id="english"></a>
+The project is alpha. The public API is `expand`, `ExpandConfig`, `FrequencyExpander`, and `Frequency`, plus the `ts-expand` command.
 
-## English
+## Why it exists
 
-**timeseries-expand** expands low-frequency time series into high-frequency series with **publication-aware forward fill** - every published value carries forward until the next publication, rather than being interpolated or back-filled.
+A low-frequency number is often about an earlier period than the day it becomes known. January CPI may be released in February. A weekly price index may be dated the day it is posted, and that day moves when a holiday delays the release.
 
-Built for real-world data: weekly releases shifted by holidays, monthly indicators with occasional gaps, annual statistics that need daily granularity for downstream models.
+Expanding that series by interpolating toward the next print, or by backward-filling from a period-end label, writes a not-yet-released value onto earlier dates. A model trained on that grid is fitting the future.
 
-### Why?
+This library does not estimate a publication lag, and it does not keep vintages or revisions. It forward-fills from the timestamps in your frame, on the half-open interval `[T, T_next)`. If you date each row at the moment the figure was knowable, that figure appears only on that timestamp and later ones. A skipped release stays on the previous value instead of being bridged by the following print. Intervals that are long for the source cadence are marked so you can audit them.
 
-Most off-the-shelf resamplers assume strict periodicity. Real publishing schedules aren't like that:
+## Install
 
-- A weekly coal price index published on Monday - except when Monday is a public holiday, when it's pushed to Tuesday or Wednesday.
-- A monthly indicator with the occasional skipped release.
-- An annual figure that downstream code needs at hourly granularity.
-
-`timeseries-expand` handles these cases explicitly and flags gaps so you can audit them later.
-
-### Supported frequency ladder
-
-Any source frequency can be expanded to any higher (finer) target frequency.
-
-| Source / Target | Yearly | Quarterly | Monthly | Semi-Month | Weekly | Daily | Hourly |
-|---|---|---|---|---|---|---|---|
-| Yearly      | - | Y | Y | Y | Y | Y | Y |
-| Quarterly   | - | - | Y | Y | Y | Y | Y |
-| Monthly     | - | - | - | Y | Y | Y | Y |
-| Semi-Month  | - | - | - | - | Y | Y | Y |
-| Weekly      | - | - | - | - | - | Y | Y |
-| Daily       | - | - | - | - | - | - | Y |
-| Hourly      | - | - | - | - | - | - | - |
-
-21 supported combinations.
-
-### Install
+Python 3.10 or newer. Runtime dependencies are `pandas` (>= 2.2) and `numpy`.
 
 ```bash
 pip install timeseries-expand
 ```
 
-### Quick start
+From a checkout:
+
+```bash
+pip install -e ".[dev]"
+```
+
+## Quickstart
 
 ```python
 import pandas as pd
 from timeseries_expand import expand
 
-# Weekly coal price index, published roughly every Monday
-df = pd.DataFrame({
-    "timestamp": pd.to_datetime([
-        "2024-01-08", "2024-01-15", "2024-01-22",
-        "2024-01-29", "2024-02-12",
-    ]),
-    "value": [101.5, 102.3, 103.1, 102.8, 104.2],
-})
+# Publication dates, not the period each figure describes.
+# The 2024-02-05 release is missing.
+df = pd.DataFrame(
+    {
+        "timestamp": pd.to_datetime(
+            [
+                "2024-01-08",
+                "2024-01-15",
+                "2024-01-22",
+                "2024-01-29",
+                "2024-02-12",
+            ]
+        ),
+        "value": [101.5, 102.3, 103.1, 102.8, 104.2],
+    }
+)
 
-result = expand(df, source_freq="W-MON", target_freq="h")
-print(result.head())
+daily = expand(df, source_freq="W-MON", target_freq="D")
+
+window = daily.loc[(daily["timestamp"] >= "2024-02-09") & (daily["timestamp"] <= "2024-02-12")]
+print(window.to_string(index=False))
 ```
 
-### Features
+The same example is [`examples/quickstart.py`](examples/quickstart.py). It prints:
 
-- **Publication-aware forward fill** - semantics `[T, T_next)` (carries forward until the next release)
-- **Gap detection** - flags intervals exceeding 1.5x expected cadence with `gap_flag` column
-- **DST-safe** - internal UTC, configurable display timezone
-- **21 frequency combinations** - expand yearly/quarterly/monthly/weekly/daily data
-- **173 tests** - pytest + Hypothesis property-based tests
-- **3 call patterns** - functional API, class-based API, CLI
+```text
+                timestamp  value  gap_flag
+2024-02-09 00:00:00+00:00  102.8     False
+2024-02-10 00:00:00+00:00  102.8     False
+2024-02-11 00:00:00+00:00  102.8     False
+2024-02-12 00:00:00+00:00  104.2      True
+```
 
+`2024-02-05` was never published. Through `2024-02-11` the series still holds the 29 January value, `102.8`. The 12 February print, `104.2`, starts on that day only. `gap_flag` is true on that row because the gap is 14 days and the default weekly threshold is `7 * 1.5` days. The same call with `target_freq="h"` keeps `102.8` through `2024-02-11 23:00` UTC.
 
+## What the expansion does
 
-### Custom output date format
+Given a frame with a timestamp column and a value column:
 
-Pass `date_format` to format output timestamps as strings using any
-[pandas strftime pattern](https://docs.python.org/3/library/datetime.html#strftime-and-strptime-format-codes):
+- Timestamps are parsed with `utc=True`. Naive values are read as UTC. Aware values are converted to UTC.
+- The output index runs from the first timestamp through the last at `target_freq`, and every source timestamp is inserted into it. A release that misses the regular grid (Wednesday instead of Monday) keeps its real timestamp.
+- `value` is forward-filled. The observation at `T` covers `[T, T_next)`. Nothing is filled before the first timestamp. With two or more distinct timestamps, the index stops at the last one: there is no extrapolation past the last publication.
+- One distinct timestamp has no end, so the expander emits a short default run of target periods: 2 for yearly, monthly, and semi-monthly; 4 for quarterly; 7 for weekly; 24 for daily and hourly.
+- `source_freq` does not snap dates onto a calendar. It only selects the expected spacing used for gap detection.
+- `gap_flag` is true only on the source timestamp that ends an interval longer than `expected_days * gap_threshold_multiplier` (default multiplier `1.5`). Filled rows inside the gap stay `False`. `expected_days` is 366, 92, 31, 15, 7, 1, and 1 for `YE`, `QE`, `ME`, `SME`, `W-MON`, `D`, and `h`. The hourly alias uses one day, not one hour.
+- `timezone` other than `"UTC"` converts the finished timestamps for display. `date_format`, if set, then applies `strftime` and the time column becomes strings.
+- `start` and `end` must fall inside the input minimum and maximum, inclusive, or the call raises `ValueError`. `start > end` also raises `ValueError`. The grid is limited to that window, but forward-fill only sees source timestamps inside the window. If `start` sits between two publications, output begins at the next source timestamp in range, not at `start`, and the earlier value is not carried in.
+- Duplicate timestamps: the last row is kept. Rows with a missing timestamp are dropped. A NaN value is filled from the previous observation, and a leading NaN is dropped. Gap detection looks at timestamp spacing only, so a NaN value is not itself a gap.
+- The only implemented fill is forward fill. `FrequencyExpander.expand(..., how="nearest")` raises `NotImplementedError`.
+- Unknown frequency strings raise `ValueError`. A coarser target than the source is not rejected; the table below is the set of coarser-to-finer expansions the tests cover.
+
+## Frequencies
+
+| Source \ target | QE | ME | SME | W-MON | D | h |
+| --- | --- | --- | --- | --- | --- | --- |
+| YE | yes | yes | yes | yes | yes | yes |
+| QE |  | yes | yes | yes | yes | yes |
+| ME |  |  | yes | yes | yes | yes |
+| SME |  |  |  | yes | yes | yes |
+| W-MON |  |  |  |  | yes | yes |
+| D |  |  |  |  |  | yes |
+
+That is 21 combinations. `h` is a valid alias and a valid target. Nothing in this set is finer than hourly.
+
+`Frequency` members and their pandas aliases:
+
+| Member | Alias |
+| --- | --- |
+| `Frequency.YEARLY` | `YE` |
+| `Frequency.QUARTERLY` | `QE` |
+| `Frequency.MONTHLY` | `ME` |
+| `Frequency.SEMI_MONTHLY` | `SME` |
+| `Frequency.WEEKLY` | `W-MON` |
+| `Frequency.DAILY` | `D` |
+| `Frequency.HOURLY` | `h` |
+
+## API
+
+### `expand`
 
 ```python
-# Functional API
-result = expand(df, "W-MON", "h", date_format="%Y-%m-%d %H:%M")
-# Result: "2024-01-01 00:00"
-
-result = expand(df, "ME", "D", date_format="%Y-%m")
-# Result: "2024-01" (year-month only)
-
-result = expand(df, "W-MON", "D", date_format="%Y W%W")
-# Result: "2024 W01" (ISO week)
+expand(
+    df,
+    source_freq,
+    target_freq,
+    *,
+    timezone="UTC",
+    gap_threshold_multiplier=1.5,
+    time_col="timestamp",
+    value_col="value",
+    date_format=None,
+    start=None,
+    end=None,
+)
 ```
 
-CLI:
+`source_freq` and `target_freq` are aliases or `Frequency` values. The result has the time column, the value column, and `gap_flag`. Column names follow `time_col` and `value_col`. `start`, `end`, and `date_format` are optional; see the clipping and formatting rules above.
 
-```bash
-ts-expand in.csv out.csv --source-freq W-MON --target-freq h \
-    --date-format "%Y-%m-%d"
-```
+### `ExpandConfig` and `FrequencyExpander`
 
-**Common placeholders** (pandas supports a subset of strftime):
-| code | meaning | example |
-|------|---------|---------|
-| `%Y` | 4-digit year | 2024 |
-| `%m` | month (01-12) | 01 |
-| `%d` | day of month (01-31) | 15 |
-| `%H:%M` | hour:minute | 09:30 |
-| `%a` | weekday abbr | Mon |
-| `%b` | month abbr | Jan |
-| `%j` | day of year (001-366) | 035 |
-| `%W` | ISO week number (00-53) | 05 |
-| `%z` | UTC offset | +0800 |
-
-Omit `date_format` (default `None`) to keep output as `Timestamp` objects.
-
-
-### Custom output time range
-
-Clip the output to a subset of the input range with `start` / `end`:
-
-```python
-# Functional API
-result = expand(df, "W-MON", "h", start="2024-03-01", end="2024-06-30")
-# Output: 2024-03-01 to 2024-06-30 (clipped, no extrapolation)
-
-result = expand(df, "W-MON", "h", start="2024-12-01")
-# Only start: goes from 2024-12-01 to the input's last date
-```
-
-CLI:
-
-```bash
-ts-expand in.csv out.csv --source-freq W-MON --target-freq h \
-    --start 2024-03-01 --end 2024-06-30
-```
-
-**Rules**:
-- `start` / `end` must lie **within** the input data range; otherwise `ValueError`.
-- `start > end` raises `ValueError` at config construction.
-- Accepts ISO date strings, `pd.Timestamp`, or `datetime.date`. Naive values are assumed UTC.
-- Combine with `date_format` for formatted output: `expand(df, "W-MON", "h", start="...", date_format="%Y-%m-%d")`.
-
-
-
-
-### CLI
-
-```bash
-ts-expand input.csv output.csv --source-freq W-MON --target-freq h
-ts-expand --version
-```
-
-### Contributing
-
-See [CONTRIBUTING.md](CONTRIBUTING.md).
-
-### License
-
-MIT - see [LICENSE](LICENSE).
-
----
-
-<a id="中文"></a>
-
-## 中文
-
-**timeseries-expand** 用"按发布时点的前向填充"语义，将低频时间序列扩充到高频 - 每个发布值沿用至下一次发布。
-
-为真实场景设计：被节假日推迟的周度发布、偶尔缺失的月度指标、需要小时级粒度的年度统计数据。
-
-### 支持的频率阶梯
-
-任意源频率可扩充到任意更高的目标频率。共支持 21 种组合。
-
-| 源 / 目标 | 年度 | 季度 | 月度 | 半月 | 周度 | 日度 | 小时 |
-|---|---|---|---|---|---|---|---|
-| 年度      | - | Y | Y | Y | Y | Y | Y |
-| 季度      | - | - | Y | Y | Y | Y | Y |
-| 月度      | - | - | - | Y | Y | Y | Y |
-| 半月      | - | - | - | - | Y | Y | Y |
-| 周度      | - | - | - | - | - | Y | Y |
-| 日度      | - | - | - | - | - | - | Y |
-| 小时      | - | - | - | - | - | - | - |
-
-### 安装
-
-```bash
-pip install timeseries-expand
-```
-
-### 快速上手
+`FrequencyExpander.expand` takes an `ExpandConfig` and returns the same kind of frame. Use it when you want to reuse one configuration.
 
 ```python
 import pandas as pd
-from timeseries_expand import expand
+from timeseries_expand import ExpandConfig, Frequency, FrequencyExpander
 
-df = pd.DataFrame({
-    "timestamp": pd.to_datetime([
-        "2024-01-08", "2024-01-15", "2024-01-22",
-        "2024-01-29", "2024-02-12",
-    ]),
-    "value": [101.5, 102.3, 103.1, 102.8, 104.2],
-})
-
-result = expand(df, source_freq="W-MON", target_freq="h")
-print(result.head())
+df = pd.DataFrame(
+    {
+        "timestamp": pd.to_datetime(["2024-01-08", "2024-01-15"]),
+        "value": [101.5, 102.3],
+    }
+)
+cfg = ExpandConfig(source_freq=Frequency.WEEKLY, target_freq=Frequency.DAILY)
+result = FrequencyExpander().expand(df, cfg)
 ```
 
-### 核心特性
+`Frequency.parse` accepts a member or one of the aliases above.
 
-- **按发布时点的前向填充** - 语义 `[T, T_next)`，沿用至下一次发布
-- **间隙检测** - 默认 1.5 倍期望周期以上的间隔自动标记 `gap_flag`
-- **DST 安全** - 内部 UTC，可配置显示时区
-- **21 种频率组合** - 年级/季度/月度/半月/周度/日度数据任意扩充
-- **173 个测试** - pytest + Hypothesis 属性测试
-- **3 种调用方式** - 函数式 API、类 API、CLI
+### Command line
 
-
-
-### 自定义输出时间范围
-
-使用 `start` / `end` 把输出裁剪到输入的子区间：
-
-```python
-result = expand(df, "W-MON", "h", start="2024-03-01", end="2024-06-30")
-# 输出：2024-03-01 到 2024-06-30（裁剪，不外推）
-
-result = expand(df, "W-MON", "h", start="2024-12-01")
-# 只给 start：从 2024-12-01 到输入的最后一个日期
-```
-
-CLI：
+`ts-expand` reads a CSV and writes a CSV. Both frequency flags are required to run a conversion. `--time-col` and `--value-col` default to `timestamp` and `value`. `--timezone` defaults to `UTC`.
 
 ```bash
-ts-expand in.csv out.csv --source-freq W-MON --target-freq h \
-    --start 2024-03-01 --end 2024-06-30
+ts-expand input.csv output.csv --source-freq W-MON --target-freq D
+ts-expand input.csv output.csv --source-freq ME --target-freq D \
+    --start 2024-03-31 --end 2024-06-30 --date-format "%Y-%m-%d"
 ```
 
-**规则**：
-- `start` / `end` 必须落在**输入数据范围内**，否则抛 `ValueError`。
-- `start > end` 在配置构造时就抛 `ValueError`。
-- 接受 ISO 日期字符串、`pd.Timestamp` 或 `datetime.date`，naive 值假定为 UTC。
-- 可与 `date_format` 组合：`expand(df, "W-MON", "h", start="...", date_format="%Y-%m-%d")`。
+## Development
 
-### 命令行
+See [CONTRIBUTING.md](CONTRIBUTING.md). Tests live in `tests/` and use pytest and Hypothesis:
 
 ```bash
-ts-expand input.csv output.csv --source-freq W-MON --target-freq h
-ts-expand --version
+TZ=UTC pytest
 ```
 
-### 文档
+Changes are recorded in [CHANGELOG.md](CHANGELOG.md). Issues: <https://github.com/Lance-Chen/timeseries-expand/issues>.
 
-GitHub: https://github.com/Lance-Chen/timeseries-expand  
-PyPI: https://pypi.org/project/timeseries-expand/
+## License
+
+Released under the MIT License. See [LICENSE](LICENSE).
